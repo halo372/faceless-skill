@@ -1,0 +1,218 @@
+name: Reusable Stickman video
+
+on:
+  workflow_call:
+    inputs:
+      skill_ref:
+        description: Ref of halo372/faceless-skill containing the workflow assets
+        type: string
+        required: false
+        default: main
+      topic:
+        description: Story topic for the original video
+        type: string
+        required: false
+        default: What if every light in your city went out for a week?
+      project_name:
+        description: Output project name
+        type: string
+        required: false
+        default: blackout-week
+      narrator:
+        description: Kokoro narrator voice
+        type: string
+        required: false
+        default: am_michael
+      target_seconds:
+        description: Approximate narration length in seconds
+        type: number
+        required: false
+        default: 60
+      aspects:
+        description: Output aspect ratio
+        type: string
+        required: false
+        default: both
+      model:
+        description: Free OpenRouter model ID; must end in :free
+        type: string
+        required: false
+        default: google/gemma-4-31b-it:free
+      review_pass:
+        description: Ask Claude to review and optionally correct the contact sheet
+        type: boolean
+        required: false
+        default: true
+      max_fix_rounds:
+        description: Maximum automatic shot-code repair attempts
+        type: number
+        required: false
+        default: 4
+      workers:
+        description: Chrome render workers
+        type: number
+        required: false
+        default: 2
+      render_demo:
+        description: Render the included example as a setup sanity check
+        type: boolean
+        required: false
+        default: true
+      script_path:
+        description: Optional script.txt path relative to the caller repository
+        type: string
+        required: false
+        default: ""
+      shots_path:
+        description: Optional src/shots.js path relative to the caller repository
+        type: string
+        required: false
+        default: ""
+    secrets:
+      OPENROUTER_API_KEY:
+        description: Optional OpenRouter key; without it provide both script_path and shots_path
+        required: false
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: Story topic for the original video
+        type: string
+        required: true
+        default: What if every light in your city went out for a week?
+      project_name:
+        description: Output project name
+        type: string
+        required: true
+        default: blackout-week
+      narrator:
+        description: Kokoro narrator voice
+        type: string
+        required: true
+        default: am_michael
+      target_seconds:
+        description: Approximate narration length in seconds
+        type: number
+        required: true
+        default: 60
+      aspects:
+        description: Output aspect ratio
+        type: choice
+        options:
+          - 16x9
+          - 9x16
+          - both
+        required: true
+        default: both
+      model:
+        description: Free OpenRouter model ID; must end in :free
+        type: string
+        required: true
+        default: google/gemma-4-31b-it:free
+      review_pass:
+        description: Ask Claude to review and optionally correct the contact sheet
+        type: boolean
+        required: true
+        default: true
+      max_fix_rounds:
+        description: Maximum automatic shot-code repair attempts
+        type: number
+        required: true
+        default: 4
+      workers:
+        description: Chrome render workers
+        type: number
+        required: true
+        default: 2
+      render_demo:
+        description: Render the included example as a setup sanity check
+        type: boolean
+        required: true
+        default: true
+      script_path:
+        description: Optional script.txt path relative to this repository
+        type: string
+        required: false
+      shots_path:
+        description: Optional src/shots.js path relative to this repository
+        type: string
+        required: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      TOPIC: ${{ inputs.topic }}
+      PROJECT_NAME: ${{ inputs.project_name }}
+      NARRATOR: ${{ inputs.narrator }}
+      TARGET_SECONDS: ${{ inputs.target_seconds }}
+      ASPECTS: ${{ inputs.aspects }}
+      MODEL: ${{ inputs.model }}
+      REVIEW_PASS: ${{ inputs.review_pass }}
+      MAX_FIX_ROUNDS: ${{ inputs.max_fix_rounds }}
+      WORKERS: ${{ inputs.workers }}
+      RENDER_DEMO: ${{ inputs.render_demo }}
+      SCRIPT_PATH: ${{ inputs.script_path }}
+      SHOTS_PATH: ${{ inputs.shots_path }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    steps:
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+
+      - name: Check out reusable workflow assets
+        uses: actions/checkout@v4
+        with:
+          repository: halo372/faceless-skill
+          ref: ${{ inputs.skill_ref || 'main' }}
+          path: action-source
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Cache voice and Whisper models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.faceless-videos/kokoro
+            ~/.cache/huggingface/hub
+          key: faceless-models-v1-${{ runner.os }}-kokoro-whisper-small-en
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-liberation xdg-utils curl wget
+          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+            -O "$RUNNER_TEMP/google-chrome.deb"
+          sudo apt-get install -y -qq "$RUNNER_TEMP/google-chrome.deb"
+          echo "CHROME=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+
+      - name: Set up the Stickman engine and local voice
+        run: bash action-source/faceless-videos/scripts/setup.sh
+
+      - name: Install OpenRouter API client
+        run: uv pip install --python "$HOME/.faceless-videos/venv/bin/python" openai
+
+      - name: Generate and render videos
+        run: |
+          "$HOME/.faceless-videos/venv/bin/python" action-source/.github/scripts/render_stickman.py
+
+      - name: Upload videos and project files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stickman-${{ inputs.project_name || 'blackout-week' }}
+          path: videos/
+          if-no-files-found: warn
+          retention-days: 14
