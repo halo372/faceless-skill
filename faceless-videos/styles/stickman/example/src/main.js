@@ -34,7 +34,17 @@ function render(t) {
 async function boot() {
   await Promise.all([['Fredoka', 'Fredoka.woff2', { weight: '300 700' }], ['Nunito', 'Nunito.woff2', { weight: '200 1000' }]].map(async ([fam, file, d]) => { const f = new FontFace(fam, `url(fonts/${file})`, d); await f.load(); document.fonts.add(f); }));
   await loadTiming(); initGrain();
-  SHOTS = buildShots().map((s) => ({ ...s, start: s.at })).sort((a, b) => a.start - b.start);
+  const shots = buildShots();
+  for (const [i, shot] of shots.entries()) {
+    const id = typeof shot?.id === 'string' ? shot.id : `#${i + 1}`;
+    if (!Number.isFinite(shot?.at)) {
+      throw new Error(`Shot ${id} has invalid at=${String(shot?.at)}; expected a finite numeric timestamp`);
+    }
+    if (shot.end !== undefined && (!Number.isFinite(shot.end) || shot.end <= shot.at)) {
+      throw new Error(`Shot ${id} has invalid end=${String(shot.end)}; expected a finite numeric timestamp after at=${shot.at}`);
+    }
+  }
+  SHOTS = shots.map((s) => ({ ...s, start: s.at })).sort((a, b) => a.start - b.start);
   SHOTS[0].start = 0;
   for (let k = 0; k < SHOTS.length; k++) SHOTS[k].end = SHOTS[k + 1] ? SHOTS[k + 1].start : (SHOTS[k].end ?? SHOTS[k].start + 3);
   const last = SHOTS[SHOTS.length - 1]; last.end = last.end ?? last.start + 3; DURATION = SHOTS.find((s) => s.id === 'END')?.end ?? last.end;
