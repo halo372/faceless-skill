@@ -160,6 +160,8 @@ jobs:
       SCRIPT_PATH: ${{ inputs.script_path }}
       SHOTS_PATH: ${{ inputs.shots_path }}
       OMNI_ROUTER_API: ${{ secrets.OMNI_ROUTER_API }}
+      OMNI_ROUTER_MODEL: ${{ vars.OMNI_ROUTER_MODEL || 'auto/best-free' }}
+      OMNI_ROUTER_BASE_URL: ${{ vars.OMNI_ROUTER_BASE_URL }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
     steps:
       - name: Check out caller repository

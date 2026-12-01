@@ -302,6 +302,33 @@ class FreeModelFallbackTests(unittest.TestCase):
         )
         self.assertEqual(openrouter.chat.completions.create.call_count, 1)
 
+    def test_ask_skips_omni_router_without_a_configured_model(self):
+        omni_client = Mock()
+        openrouter = Mock()
+        openrouter.chat.completions.create.return_value = SimpleNamespace(
+            model="vendor/fallback:free",
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    message=SimpleNamespace(content="answer"),
+                )
+            ],
+        )
+
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            result = render_stickman.ask(
+                openrouter,
+                "vendor/fallback:free",
+                "system prompt",
+                [{"role": "user", "content": "question"}],
+                [catalog_model("vendor/fallback:free", ["text"])],
+                primary_client=omni_client,
+            )
+
+        self.assertEqual(result, "answer")
+        omni_client.chat.completions.create.assert_not_called()
+        self.assertIn("OMNI_ROUTER_MODEL is empty", stderr.getvalue())
+
     def test_rate_limit_delay_honors_retry_after_header(self):
         error = Exception("429")
         error.response = SimpleNamespace(headers={"Retry-After": "12"})

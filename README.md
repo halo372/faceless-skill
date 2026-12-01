@@ -13,11 +13,13 @@ chat models in sequence, pacing requests and honoring `Retry-After` on rate limi
 and supplied to the next model as continuation context. Visual-review fallbacks are restricted to models that accept
 image input.
 
-When `OMNI_ROUTER_API` is configured, the script tries the OmniRoute-compatible endpoint first
-(`https://omnirouters.com/v1`, with `OMNI_ROUTER_MODEL=auto` by default), then falls back to OpenRouter if that
-request fails or is truncated. Set `OMNI_ROUTER_BASE_URL` to use a different compatible endpoint.
+When `OMNI_ROUTER_API` is configured, the script tries OmniRouters first using `auto/best-free` by default
+(`https://omnirouters.com/v1`), then falls back to OpenRouter if the request fails or is truncated. Override the
+model with the `OMNI_ROUTER_MODEL` Actions variable, or set `OMNI_ROUTER_BASE_URL` to use a different compatible
+endpoint.
 
-Add `OMNI_ROUTER_API` and/or `OPENROUTER_API_KEY` as repository or organization Actions secrets. A caller workflow can invoke it like this:
+Add `OMNI_ROUTER_API` and/or `OPENROUTER_API_KEY` as repository or organization Actions secrets. Optionally set
+`OMNI_ROUTER_MODEL` as an Actions repository or organization variable to override `auto/best-free`. A caller workflow can invoke it like this:
 
 ```yaml
 name: Make Stickman video

@@ -281,7 +281,7 @@ def ask(
     max_tokens: int = 32000,
     progress_path: Path | None = None,
     primary_client=None,
-    primary_model: str = "auto",
+    primary_model: str = "",
 ) -> str:
     candidates = fallback_models(model, available_models, messages) if client else []
     print(f"Prepared {len(candidates)} OpenRouter fallback models.")
@@ -289,7 +289,7 @@ def ask(
     attempted: list[str] = []
     accumulated = ""
 
-    if primary_client:
+    if primary_client and primary_model:
         print(f"Trying OmniRoute model {primary_model} first.")
         primary_request = {
             "model": primary_model,
@@ -324,7 +324,13 @@ def ask(
                 "trying OpenRouter.",
                 file=sys.stderr,
             )
-    if not candidates and not primary_client:
+    if primary_client and not primary_model:
+        print(
+            "WARNING: OMNI_ROUTER_API is set but OMNI_ROUTER_MODEL is empty; "
+            "skipping OmniRoute and trying OpenRouter.",
+            file=sys.stderr,
+        )
+    if not candidates and not (primary_client and primary_model):
         raise RuntimeError(
             "No OMNI_ROUTER_API or OPENROUTER_API_KEY was supplied for model generation."
         )
@@ -514,6 +520,7 @@ def main() -> None:
     target_seconds = int(os.environ.get("TARGET_SECONDS", "60"))
     review_pass = bool_env("REVIEW_PASS", True)
     primary_client = omni_router_client()
+    primary_model = os.environ.get("OMNI_ROUTER_MODEL", "").strip() or "auto/best-free"
     client = openrouter_client()
     available_models = discover_free_models() if client else []
     has_model_provider = primary_client is not None or client is not None
@@ -601,7 +608,7 @@ def main() -> None:
             max_tokens=6000,
             progress_path=progress_dir / "script.partial.txt",
             primary_client=primary_client,
-            primary_model=os.environ.get("OMNI_ROUTER_MODEL", "auto"),
+            primary_model=primary_model,
         )
         (project / "script.txt").write_text(code_block(reply), encoding="utf-8")
     else:
@@ -679,7 +686,7 @@ def main() -> None:
                 max_tokens=16000,
                 progress_path=progress_dir / f"shots-round-{round_number}.partial.js",
                 primary_client=primary_client,
-                primary_model=os.environ.get("OMNI_ROUTER_MODEL", "auto"),
+                primary_model=primary_model,
             )
             shots = code_block(reply)
             (project / "src/shots.js").write_text(shots, encoding="utf-8")
@@ -767,7 +774,7 @@ def main() -> None:
             available_models,
             progress_path=progress_dir / "visual-review.partial.js",
             primary_client=primary_client,
-            primary_model=os.environ.get("OMNI_ROUTER_MODEL", "auto"),
+            primary_model=primary_model,
         )
         if review_reply.strip().upper().startswith("OK"):
             print("Visual review: OK")
