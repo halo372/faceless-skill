@@ -14,9 +14,8 @@ and supplied to the next model as continuation context. Visual-review fallbacks 
 image input.
 
 When `OMNI_ROUTER_API` is configured, the script tries the OmniRoute-compatible endpoint first
-(`https://api.cheaperinference.com/v1`, with `OMNI_ROUTER_MODEL=auto` by default), then falls back to OpenRouter
-if that request fails or is truncated. The hosted OmniRoute site now directs users to Cheaper Inference; its
-hosted API requires a Cheaper Inference API key. Set `OMNI_ROUTER_BASE_URL` to use a different compatible endpoint.
+(`https://omnirouters.com/v1`, with `OMNI_ROUTER_MODEL=auto` by default), then falls back to OpenRouter if that
+request fails or is truncated. Set `OMNI_ROUTER_BASE_URL` to use a different compatible endpoint.
 
 Add `OMNI_ROUTER_API` and/or `OPENROUTER_API_KEY` as repository or organization Actions secrets. A caller workflow can invoke it like this:
 

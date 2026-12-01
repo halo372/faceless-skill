@@ -121,7 +121,7 @@ def omni_router_client():
         raise RuntimeError("OpenAI client is missing; workflow dependency installation failed") from exc
     base_url = os.environ.get(
         "OMNI_ROUTER_BASE_URL",
-        "https://api.cheaperinference.com/v1",
+        "https://omnirouters.com/v1",
     ).rstrip("/")
     return OpenAI(base_url=base_url, api_key=key, max_retries=0)
 
