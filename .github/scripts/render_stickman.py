@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 
 ROOT = Path(os.environ.get("GITHUB_WORKSPACE", Path.cwd())).resolve()
@@ -102,12 +104,81 @@ def openrouter_client():
     )
 
 
-def ask(client, model: str, system: str, messages: list[dict], max_tokens: int = 32000) -> str:
-    response = client.chat.completions.create(
-        model=model,
-        max_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, *messages],
+def discover_free_models() -> list[dict]:
+    request = Request(
+        "https://openrouter.ai/api/v1/models",
+        headers={"Accept": "application/json"},
     )
+    try:
+        with urlopen(request, timeout=15) as response:
+            payload = json.load(response)
+    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+        print(
+            f"WARNING: Could not fetch OpenRouter's free-model list ({exc}); "
+            "using only the configured model.",
+            file=sys.stderr,
+        )
+        return []
+
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        raise RuntimeError("OpenRouter's models endpoint returned an unexpected response")
+    free_models = []
+    for item in models:
+        if not isinstance(item, dict) or not str(item.get("id", "")).endswith(":free"):
+            continue
+        architecture = item.get("architecture")
+        input_modalities = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+        output_modalities = architecture.get("output_modalities") if isinstance(architecture, dict) else None
+        endpoints = item.get("endpoints")
+        if (
+            isinstance(input_modalities, list)
+            and "text" in input_modalities
+            and isinstance(output_modalities, list)
+            and "text" in output_modalities
+            and isinstance(endpoints, list)
+            and "/api/v1/chat/completions" in endpoints
+        ):
+            free_models.append(item)
+    return free_models
+
+
+def fallback_models(model: str, available_models: list[dict], messages: list[dict]) -> list[str]:
+    needs_images = any(
+        isinstance(message.get("content"), list)
+        and any(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for part in message["content"]
+        )
+        for message in messages
+        if isinstance(message, dict)
+    )
+    candidates = [
+        item["id"]
+        for item in available_models
+        if not needs_images
+        or "image" in item.get("architecture", {}).get("input_modalities", [])
+    ]
+    return list(dict.fromkeys([model, *candidates]))
+
+
+def ask(
+    client,
+    model: str,
+    system: str,
+    messages: list[dict],
+    available_models: list[dict],
+    max_tokens: int = 32000,
+) -> str:
+    request = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "messages": [{"role": "system", "content": system}, *messages],
+    }
+    candidates = fallback_models(model, available_models, messages)
+    if len(candidates) > 1:
+        request["extra_body"] = {"models": candidates}
+    response = client.chat.completions.create(**request)
     content = response.choices[0].message.content
     if isinstance(content, str):
         return content
@@ -188,6 +259,11 @@ def main() -> None:
     target_seconds = int(os.environ.get("TARGET_SECONDS", "60"))
     review_pass = bool_env("REVIEW_PASS", True)
     client = openrouter_client()
+    available_models = discover_free_models() if client else []
+    if available_models:
+        print(
+            f"OpenRouter found {len(available_models)} free chat models for automatic fallback."
+        )
 
     run_suffix = "-".join(
         value for value in (os.environ.get("GITHUB_RUN_ID"), os.environ.get("GITHUB_RUN_ATTEMPT")) if value
@@ -256,6 +332,7 @@ def main() -> None:
             model,
             system_script,
             [{"role": "user", "content": script_prompt}],
+            available_models,
             max_tokens=6000,
         )
         (project / "script.txt").write_text(code_block(reply), encoding="utf-8")
@@ -327,7 +404,7 @@ def main() -> None:
         review_dir.mkdir(exist_ok=True)
         reply = ""
         for round_number in range(max_fix_rounds + 1):
-            reply = ask(client, model, system_shots, messages)
+            reply = ask(client, model, system_shots, messages, available_models)
             shots = code_block(reply)
             (project / "src/shots.js").write_text(shots, encoding="utf-8")
             (review_dir / f"shots.v{round_number}.js").write_text(shots, encoding="utf-8")
@@ -406,7 +483,7 @@ def main() -> None:
                 ],
             },
         ]
-        review_reply = ask(client, model, system_shots, review_messages)
+        review_reply = ask(client, model, system_shots, review_messages, available_models)
         if review_reply.strip().upper().startswith("OK"):
             print("Visual review: OK")
         else:

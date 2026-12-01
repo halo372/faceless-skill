@@ -34,7 +34,7 @@ on:
         required: false
         default: both
       model:
-        description: Free OpenRouter model ID; must end in :free
+        description: Preferred free OpenRouter model; automatically falls back to other available free models
         type: string
         required: false
         default: google/gemma-4-31b-it:free
@@ -104,7 +104,7 @@ on:
         required: true
         default: both
       model:
-        description: Free OpenRouter model ID; must end in :free
+        description: Preferred free OpenRouter model; automatically falls back to other available free models
         type: string
         required: true
         default: google/gemma-4-31b-it:free
