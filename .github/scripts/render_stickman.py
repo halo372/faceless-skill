@@ -30,17 +30,7 @@ EXTRA_VOICES = (
     "'Kid': ('af_nicole', 1.08), 'Stranger': ('am_puck', 0.95), "
     "'Voice': ('am_onyx', 0.85)"
 )
-ENGINE_FILES = (
-    "src/core/lib.js",
-    "src/core/timing.js",
-    "src/core/view.js",
-    "src/core/fig.js",
-    "src/core/gfx.js",
-    "src/core/look.js",
-    "src/sets/rooms.js",
-    "src/sets/more.js",
-    "src/main.js",
-)
+NVIDIA_FALLBACK_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 
 
 def run(
@@ -159,7 +149,20 @@ def fallback_models(model: str, available_models: list[dict], messages: list[dic
         if not needs_images
         or "image" in item.get("architecture", {}).get("input_modalities", [])
     ]
-    return list(dict.fromkeys([model, *candidates]))[:3]
+    nvidia_model = next(
+        (item for item in available_models if item.get("id") == NVIDIA_FALLBACK_MODEL),
+        None,
+    )
+    nvidia_supports_images = (
+        isinstance(nvidia_model, dict)
+        and "image" in nvidia_model.get("architecture", {}).get("input_modalities", [])
+    )
+    prioritized = (
+        [NVIDIA_FALLBACK_MODEL]
+        if isinstance(nvidia_model, dict) and (not needs_images or nvidia_supports_images)
+        else []
+    )
+    return list(dict.fromkeys([model, *prioritized, *candidates]))[:3]
 
 
 def response_text(message) -> str | None:
@@ -188,38 +191,41 @@ def ask(
     candidates = fallback_models(model, available_models, messages)
     request_messages = [{"role": "system", "content": system}, *messages]
     attempted: list[str] = []
-    attempt_index = 0
-    while attempt_index < len(candidates):
-        remaining = candidates[attempt_index:]
+    accumulated = ""
+    for candidate_index, candidate_model in enumerate(candidates):
+        current_messages = request_messages
+        if accumulated:
+            current_messages = [
+                *request_messages,
+                {"role": "assistant", "content": accumulated},
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous response was cut off. Continue exactly from its final character; "
+                        "do not repeat any of it or add a new code fence. Return only the continuation."
+                    ),
+                },
+            ]
         request = {
-            "model": remaining[0],
+            "model": candidate_model,
             "max_tokens": max_tokens,
-            "messages": request_messages,
+            "messages": current_messages,
         }
-        if len(remaining) > 1:
-            request["extra_body"] = {"models": remaining}
 
         response = client.chat.completions.create(**request)
         choices = getattr(response, "choices", [])
         choice = choices[0] if choices else None
         message = getattr(choice, "message", None)
         text = response_text(message)
-        if text:
-            return text
-
-        response_model = getattr(response, "model", None)
-        used_model = response_model if response_model in candidates else remaining[0]
         finish_reason = getattr(choice, "finish_reason", "unknown")
-        if finish_reason == "length" and max_tokens < 32000:
+        if not text and finish_reason == "length" and max_tokens < 32000:
             retry_max_tokens = min(max_tokens * 2, 32000)
             retry_request = {
                 **request,
-                "model": used_model,
                 "max_tokens": retry_max_tokens,
             }
-            retry_request.pop("extra_body", None)
             print(
-                f"WARNING: OpenRouter model {used_model} hit the output limit; "
+                f"WARNING: OpenRouter model {candidate_model} hit the output limit; "
                 f"retrying with max_tokens={retry_max_tokens}.",
                 file=sys.stderr,
             )
@@ -228,19 +234,30 @@ def ask(
             choice = choices[0] if choices else None
             message = getattr(choice, "message", None)
             text = response_text(message)
-            if text:
-                return text
             finish_reason = getattr(choice, "finish_reason", "unknown")
+
+        response_model = getattr(response, "model", None)
+        used_model = response_model if response_model in candidates else candidate_model
+        if text:
+            accumulated += text
+        if text and finish_reason != "length":
+            return accumulated
 
         attempted.append(f"{used_model} (finish reason: {finish_reason})")
         print(
-            f"WARNING: OpenRouter model {used_model} returned no text; trying another free model.",
+            f"WARNING: OpenRouter model {used_model} "
+            f"{'output was truncated' if finish_reason == 'length' else 'returned no text'}; "
+            "trying another free model.",
             file=sys.stderr,
         )
-        attempt_index = max(attempt_index + 1, candidates.index(used_model) + 1)
+        if candidate_index + 1 < len(candidates) and accumulated:
+            print(
+                f"Continuing the partial response with {candidates[candidate_index + 1]}.",
+                file=sys.stderr,
+            )
 
     raise RuntimeError(
-        "OpenRouter returned no text content after trying free models: "
+        "OpenRouter could not complete a text response after trying free models: "
         + "; ".join(attempted)
     )
 
@@ -412,11 +429,10 @@ def main() -> None:
     run([str(SKILL / "scripts/py"), "tools/voice.py", "."], cwd=project)
     run([str(SKILL / "scripts/py"), str(SKILL / "scripts/words.py"), "."], cwd=project)
 
-    engine = "\n\n".join(
-        f"=== {filename} ===\n{(EXAMPLE / filename).read_text(encoding='utf-8')}"
-        for filename in ENGINE_FILES
-    )
     example_shots = (EXAMPLE / "src/shots.js").read_text(encoding="utf-8")
+    reference_end = example_shots.find("// ── THE HOUR")
+    if reference_end >= 0:
+        example_shots = example_shots[:reference_end]
     lines = json.loads((project / "data/lines.json").read_text(encoding="utf-8"))["lines"]
     lines_text = "\n".join(
         f"{line['i']:>3} [{line['who']}] {line['start']:.2f}-{line['end']:.2f}  "
@@ -441,9 +457,7 @@ def main() -> None:
         "NARRATION LINES (index, speaker, start-end seconds, text). Shots are keyed to words with wd(line, k) / "
         "cut(line, k):\n"
         + lines_text
-        + "\n\nENGINE SOURCE (read it; only import names that really exist):\n"
-        + engine
-        + "\n\nREFERENCE shots.js (a different story: copy the technique, not the content):\n```js\n"
+        + "\n\nENGINE IMPORTS AND REFERENCE shots.js (only these imports exist; copy technique, not story):\n```js\n"
         + example_shots
         + "\n```\n\nREQUIREMENTS\n"
         "1. `export function buildShots()` returning the shot array; every narration line gets a picture; silent beats get a picture with no words.\n"
@@ -467,7 +481,14 @@ def main() -> None:
         review_dir.mkdir(exist_ok=True)
         reply = ""
         for round_number in range(max_fix_rounds + 1):
-            reply = ask(client, model, system_shots, messages, available_models)
+            reply = ask(
+                client,
+                model,
+                system_shots,
+                messages,
+                available_models,
+                max_tokens=16000,
+            )
             shots = code_block(reply)
             (project / "src/shots.js").write_text(shots, encoding="utf-8")
             (review_dir / f"shots.v{round_number}.js").write_text(shots, encoding="utf-8")
