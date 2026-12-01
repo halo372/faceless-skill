@@ -150,6 +150,46 @@ class FreeModelFallbackTests(unittest.TestCase):
             render_stickman.NVIDIA_FALLBACK_MODEL,
         )
 
+    def test_ask_falls_back_when_provider_rate_limits_a_model(self):
+        class FakeRateLimitError(Exception):
+            pass
+
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            FakeRateLimitError("429"),
+            SimpleNamespace(
+                model=render_stickman.NVIDIA_FALLBACK_MODEL,
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content="answer"),
+                    )
+                ],
+            ),
+        ]
+        available = [
+            catalog_model(render_stickman.NVIDIA_FALLBACK_MODEL, ["text", "image"])
+        ]
+
+        with (
+            patch.object(render_stickman, "RATE_LIMIT_EXCEPTIONS", (FakeRateLimitError,)),
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            result = render_stickman.ask(
+                client,
+                "preferred:free",
+                "system prompt",
+                [{"role": "user", "content": "question"}],
+                available,
+            )
+
+        self.assertEqual(result, "answer")
+        self.assertEqual(client.chat.completions.create.call_count, 2)
+        self.assertEqual(
+            client.chat.completions.create.call_args_list[1].kwargs["model"],
+            render_stickman.NVIDIA_FALLBACK_MODEL,
+        )
+
     def test_ask_continues_truncated_output_with_nvidia_model(self):
         client = Mock()
         client.chat.completions.create.side_effect = [

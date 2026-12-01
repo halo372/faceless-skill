@@ -14,6 +14,13 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+try:
+    from openai import RateLimitError
+except ImportError:
+    RATE_LIMIT_EXCEPTIONS = ()
+else:
+    RATE_LIMIT_EXCEPTIONS = (RateLimitError,)
+
 
 ROOT = Path(os.environ.get("GITHUB_WORKSPACE", Path.cwd())).resolve()
 SKILL = Path(__file__).resolve().parents[2] / "faceless-videos"
@@ -212,7 +219,16 @@ def ask(
             "messages": current_messages,
         }
 
-        response = client.chat.completions.create(**request)
+        try:
+            response = client.chat.completions.create(**request)
+        except RATE_LIMIT_EXCEPTIONS:
+            attempted.append(f"{candidate_model} (rate limited)")
+            print(
+                f"WARNING: OpenRouter model {candidate_model} was rate limited; "
+                "trying another free model.",
+                file=sys.stderr,
+            )
+            continue
         choices = getattr(response, "choices", [])
         choice = choices[0] if choices else None
         message = getattr(choice, "message", None)
@@ -229,7 +245,16 @@ def ask(
                 f"retrying with max_tokens={retry_max_tokens}.",
                 file=sys.stderr,
             )
-            response = client.chat.completions.create(**retry_request)
+            try:
+                response = client.chat.completions.create(**retry_request)
+            except RATE_LIMIT_EXCEPTIONS:
+                attempted.append(f"{candidate_model} (rate limited on retry)")
+                print(
+                    f"WARNING: OpenRouter model {candidate_model} was rate limited; "
+                    "trying another free model.",
+                    file=sys.stderr,
+                )
+                continue
             choices = getattr(response, "choices", [])
             choice = choices[0] if choices else None
             message = getattr(choice, "message", None)
