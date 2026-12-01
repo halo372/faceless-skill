@@ -162,6 +162,21 @@ def fallback_models(model: str, available_models: list[dict], messages: list[dic
     return list(dict.fromkeys([model, *candidates]))[:3]
 
 
+def response_text(message) -> str | None:
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        return content if content.strip() else None
+    if isinstance(content, list):
+        text = "".join(
+            part_text
+            for part in content
+            if getattr(part, "type", None) == "text"
+            and isinstance(part_text := getattr(part, "text", None), str)
+        )
+        return text if text.strip() else None
+    return None
+
+
 def ask(
     client,
     model: str,
@@ -188,22 +203,36 @@ def ask(
         choices = getattr(response, "choices", [])
         choice = choices[0] if choices else None
         message = getattr(choice, "message", None)
-        content = getattr(message, "content", None)
-        if isinstance(content, str) and content.strip():
-            return content
-        if isinstance(content, list):
-            text = "".join(
-                part_text
-                for part in content
-                if getattr(part, "type", None) == "text"
-                and isinstance(part_text := getattr(part, "text", None), str)
-            )
-            if text.strip():
-                return text
+        text = response_text(message)
+        if text:
+            return text
 
         response_model = getattr(response, "model", None)
         used_model = response_model if response_model in candidates else remaining[0]
-        attempted.append(f"{used_model} (finish reason: {getattr(choice, 'finish_reason', 'unknown')})")
+        finish_reason = getattr(choice, "finish_reason", "unknown")
+        if finish_reason == "length" and max_tokens < 32000:
+            retry_max_tokens = min(max_tokens * 2, 32000)
+            retry_request = {
+                **request,
+                "model": used_model,
+                "max_tokens": retry_max_tokens,
+            }
+            retry_request.pop("extra_body", None)
+            print(
+                f"WARNING: OpenRouter model {used_model} hit the output limit; "
+                f"retrying with max_tokens={retry_max_tokens}.",
+                file=sys.stderr,
+            )
+            response = client.chat.completions.create(**retry_request)
+            choices = getattr(response, "choices", [])
+            choice = choices[0] if choices else None
+            message = getattr(choice, "message", None)
+            text = response_text(message)
+            if text:
+                return text
+            finish_reason = getattr(choice, "finish_reason", "unknown")
+
+        attempted.append(f"{used_model} (finish reason: {finish_reason})")
         print(
             f"WARNING: OpenRouter model {used_model} returned no text; trying another free model.",
             file=sys.stderr,

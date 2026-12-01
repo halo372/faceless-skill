@@ -141,6 +141,47 @@ class FreeModelFallbackTests(unittest.TestCase):
             "vendor/fallback:free",
         )
 
+    def test_ask_retries_length_response_with_a_larger_token_limit(self):
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            SimpleNamespace(
+                model="preferred:free",
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="length",
+                        message=SimpleNamespace(content=None),
+                    )
+                ],
+            ),
+            SimpleNamespace(
+                model="preferred:free",
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content="answer"),
+                    )
+                ],
+            ),
+        ]
+        available = [catalog_model("vendor/fallback:free", ["text"])]
+
+        with patch("sys.stderr", new_callable=io.StringIO):
+            result = render_stickman.ask(
+                client,
+                "preferred:free",
+                "system prompt",
+                [{"role": "user", "content": "question"}],
+                available,
+                max_tokens=6000,
+            )
+
+        self.assertEqual(result, "answer")
+        self.assertEqual(client.chat.completions.create.call_count, 2)
+        retry_request = client.chat.completions.create.call_args_list[1].kwargs
+        self.assertEqual(retry_request["model"], "preferred:free")
+        self.assertEqual(retry_request["max_tokens"], 12000)
+        self.assertNotIn("extra_body", retry_request)
+
 
 if __name__ == "__main__":
     unittest.main()
