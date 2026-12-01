@@ -170,25 +170,50 @@ def ask(
     available_models: list[dict],
     max_tokens: int = 32000,
 ) -> str:
-    request = {
-        "model": model,
-        "max_tokens": max_tokens,
-        "messages": [{"role": "system", "content": system}, *messages],
-    }
     candidates = fallback_models(model, available_models, messages)
-    if len(candidates) > 1:
-        request["extra_body"] = {"models": candidates}
-    response = client.chat.completions.create(**request)
-    content = response.choices[0].message.content
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(
-            part.text
-            for part in content
-            if getattr(part, "type", None) == "text" and getattr(part, "text", None)
+    request_messages = [{"role": "system", "content": system}, *messages]
+    attempted: list[str] = []
+    attempt_index = 0
+    while attempt_index < len(candidates):
+        remaining = candidates[attempt_index:]
+        request = {
+            "model": remaining[0],
+            "max_tokens": max_tokens,
+            "messages": request_messages,
+        }
+        if len(remaining) > 1:
+            request["extra_body"] = {"models": remaining}
+
+        response = client.chat.completions.create(**request)
+        choices = getattr(response, "choices", [])
+        choice = choices[0] if choices else None
+        message = getattr(choice, "message", None)
+        content = getattr(message, "content", None)
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, list):
+            text = "".join(
+                part_text
+                for part in content
+                if getattr(part, "type", None) == "text"
+                and isinstance(part_text := getattr(part, "text", None), str)
+            )
+            if text.strip():
+                return text
+
+        response_model = getattr(response, "model", None)
+        used_model = response_model if response_model in candidates else remaining[0]
+        attempted.append(f"{used_model} (finish reason: {getattr(choice, 'finish_reason', 'unknown')})")
+        print(
+            f"WARNING: OpenRouter model {used_model} returned no text; trying another free model.",
+            file=sys.stderr,
         )
-    raise RuntimeError("OpenRouter returned no text content")
+        attempt_index = max(attempt_index + 1, candidates.index(used_model) + 1)
+
+    raise RuntimeError(
+        "OpenRouter returned no text content after trying free models: "
+        + "; ".join(attempted)
+    )
 
 
 def require_valid_settings() -> tuple[list[str], int, int]:

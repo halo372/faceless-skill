@@ -77,7 +77,13 @@ class FreeModelFallbackTests(unittest.TestCase):
     def test_ask_sends_discovered_models_to_openrouter(self):
         client = Mock()
         client.chat.completions.create.return_value = SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content="answer"))]
+            model="preferred:free",
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    message=SimpleNamespace(content="answer"),
+                )
+            ],
         )
         available = [catalog_model("vendor/fallback:free", ["text"])]
 
@@ -93,6 +99,46 @@ class FreeModelFallbackTests(unittest.TestCase):
         self.assertEqual(
             client.chat.completions.create.call_args.kwargs["extra_body"]["models"],
             ["preferred:free", "vendor/fallback:free"],
+        )
+
+    def test_ask_retries_next_model_when_response_has_no_text(self):
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            SimpleNamespace(
+                model="preferred:free",
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content=None),
+                    )
+                ],
+            ),
+            SimpleNamespace(
+                model="vendor/fallback:free",
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content="answer"),
+                    )
+                ],
+            ),
+        ]
+        available = [catalog_model("vendor/fallback:free", ["text"])]
+
+        with patch("sys.stderr", new_callable=io.StringIO):
+            result = render_stickman.ask(
+                client,
+                "preferred:free",
+                "system prompt",
+                [{"role": "user", "content": "question"}],
+                available,
+            )
+
+        self.assertEqual(result, "answer")
+        self.assertEqual(client.chat.completions.create.call_count, 2)
+        self.assertEqual(
+            client.chat.completions.create.call_args_list[1].kwargs["model"],
+            "vendor/fallback:free",
         )
 
 
