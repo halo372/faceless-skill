@@ -17,10 +17,14 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 try:
-    from openai import RateLimitError
+    from openai import APIError, BadRequestError, RateLimitError
 except ImportError:
+    API_ERROR_EXCEPTIONS = ()
+    BAD_REQUEST_EXCEPTIONS = ()
     RATE_LIMIT_EXCEPTIONS = ()
 else:
+    API_ERROR_EXCEPTIONS = (APIError,)
+    BAD_REQUEST_EXCEPTIONS = (BadRequestError,)
     RATE_LIMIT_EXCEPTIONS = (RateLimitError,)
 
 
@@ -107,6 +111,21 @@ def openrouter_client():
     )
 
 
+def omni_router_client():
+    key = os.environ.get("OMNI_ROUTER_API", "").strip()
+    if not key:
+        return None
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise RuntimeError("OpenAI client is missing; workflow dependency installation failed") from exc
+    base_url = os.environ.get(
+        "OMNI_ROUTER_BASE_URL",
+        "https://api.cheaperinference.com/v1",
+    ).rstrip("/")
+    return OpenAI(base_url=base_url, api_key=key, max_retries=0)
+
+
 def discover_free_models() -> list[dict]:
     request = Request(
         "https://openrouter.ai/api/v1/models",
@@ -164,6 +183,7 @@ def fallback_models(model: str, available_models: list[dict], messages: list[dic
         if (
             isinstance(model_id, str)
             and model_id.endswith(":free")
+            and "toolcall" not in model_id.casefold()
             and (not needs_images or "image" in modalities)
         ):
             candidates.append(model_id)
@@ -180,7 +200,8 @@ def fallback_models(model: str, available_models: list[dict], messages: list[dic
         if isinstance(nvidia_model, dict) and (not needs_images or nvidia_supports_images)
         else []
     )
-    return list(dict.fromkeys([model, *prioritized, *candidates]))
+    preferred = [model] if "toolcall" not in model.casefold() else []
+    return list(dict.fromkeys([*preferred, *prioritized, *candidates]))
 
 
 def wait_for_openrouter_slot() -> None:
@@ -259,12 +280,55 @@ def ask(
     available_models: list[dict],
     max_tokens: int = 32000,
     progress_path: Path | None = None,
+    primary_client=None,
+    primary_model: str = "auto",
 ) -> str:
-    candidates = fallback_models(model, available_models, messages)
-    print(f"Trying up to {len(candidates)} free chat models in sequence.")
+    candidates = fallback_models(model, available_models, messages) if client else []
+    print(f"Prepared {len(candidates)} OpenRouter fallback models.")
     request_messages = [{"role": "system", "content": system}, *messages]
     attempted: list[str] = []
     accumulated = ""
+
+    if primary_client:
+        print(f"Trying OmniRoute model {primary_model} first.")
+        primary_request = {
+            "model": primary_model,
+            "max_tokens": max_tokens,
+            "messages": request_messages,
+        }
+        try:
+            response = primary_client.chat.completions.create(**primary_request)
+        except API_ERROR_EXCEPTIONS as exc:
+            status = getattr(exc, "status_code", None)
+            status_text = f" (HTTP {status})" if status else ""
+            attempted.append(f"{primary_model} (request failed{status_text})")
+            print(
+                f"WARNING: OmniRoute request failed{status_text}; trying OpenRouter.",
+                file=sys.stderr,
+            )
+        else:
+            choices = getattr(response, "choices", [])
+            choice = choices[0] if choices else None
+            message = getattr(choice, "message", None)
+            text = response_text(message)
+            finish_reason = getattr(choice, "finish_reason", "unknown")
+            if text:
+                accumulated += text
+                save_progress(progress_path, accumulated)
+            if text and finish_reason != "length":
+                return accumulated
+            attempted.append(f"{primary_model} (finish reason: {finish_reason})")
+            print(
+                f"WARNING: OmniRoute model {primary_model} "
+                f"{'output was truncated' if finish_reason == 'length' else 'returned no text'}; "
+                "trying OpenRouter.",
+                file=sys.stderr,
+            )
+    if not candidates and not primary_client:
+        raise RuntimeError(
+            "No OMNI_ROUTER_API or OPENROUTER_API_KEY was supplied for model generation."
+        )
+
     for candidate_index, candidate_model in enumerate(candidates):
         current_messages = request_messages
         if accumulated:
@@ -295,6 +359,15 @@ def ask(
                 file=sys.stderr,
             )
             continue
+        except BAD_REQUEST_EXCEPTIONS as exc:
+            attempted.append(f"{candidate_model} (bad request)")
+            status = getattr(exc, "status_code", 400)
+            print(
+                f"WARNING: OpenRouter model {candidate_model} rejected the chat request "
+                f"(HTTP {status}); trying another free model.",
+                file=sys.stderr,
+            )
+            continue
         choices = getattr(response, "choices", [])
         choice = choices[0] if choices else None
         message = getattr(choice, "message", None)
@@ -318,6 +391,15 @@ def ask(
                 print(
                     f"WARNING: OpenRouter model {candidate_model} was rate limited; "
                     "trying another free model.",
+                    file=sys.stderr,
+                )
+                continue
+            except BAD_REQUEST_EXCEPTIONS as exc:
+                attempted.append(f"{candidate_model} (bad request on retry)")
+                status = getattr(exc, "status_code", 400)
+                print(
+                    f"WARNING: OpenRouter model {candidate_model} rejected the retry "
+                    f"(HTTP {status}); trying another free model.",
                     file=sys.stderr,
                 )
                 continue
@@ -350,7 +432,7 @@ def ask(
             )
 
     raise RuntimeError(
-        "OpenRouter could not complete a text response after trying free models: "
+        "Model providers could not complete a text response: "
         + "; ".join(attempted)
     )
 
@@ -431,8 +513,10 @@ def main() -> None:
     narrator = os.environ.get("NARRATOR", "am_michael")
     target_seconds = int(os.environ.get("TARGET_SECONDS", "60"))
     review_pass = bool_env("REVIEW_PASS", True)
+    primary_client = omni_router_client()
     client = openrouter_client()
     available_models = discover_free_models() if client else []
+    has_model_provider = primary_client is not None or client is not None
     if available_models:
         print(
             f"OpenRouter found {len(available_models)} free chat models:"
@@ -445,7 +529,7 @@ def main() -> None:
     ) or "local"
     output_root = ROOT / "videos" / f"{PROJECT_NAME}-{run_suffix}"
     output_root.mkdir(parents=True, exist_ok=False)
-    progress_dir = output_root / "openrouter-progress"
+    progress_dir = output_root / "generation-progress"
     if available_models:
         save_progress(
             progress_dir / "free-models.txt",
@@ -507,7 +591,7 @@ def main() -> None:
     )
     if provided_script:
         shutil.copyfile(provided_script, project / "script.txt")
-    elif client:
+    elif has_model_provider:
         reply = ask(
             client,
             model,
@@ -516,6 +600,8 @@ def main() -> None:
             available_models,
             max_tokens=6000,
             progress_path=progress_dir / "script.partial.txt",
+            primary_client=primary_client,
+            primary_model=os.environ.get("OMNI_ROUTER_MODEL", "auto"),
         )
         (project / "script.txt").write_text(code_block(reply), encoding="utf-8")
     else:
@@ -523,7 +609,7 @@ def main() -> None:
             system_script + "\n\n" + script_prompt, encoding="utf-8"
         )
         raise RuntimeError(
-            "No OPENROUTER_API_KEY or script_path was supplied. The script prompt is in "
+            "No OMNI_ROUTER_API, OPENROUTER_API_KEY, or script_path was supplied. The script prompt is in "
             f"{project / 'script_prompt.txt'}; provide both script_path and shots_path to run manually."
         )
     print((project / "script.txt").read_text(encoding="utf-8"))
@@ -578,7 +664,7 @@ def main() -> None:
     )
 
     provided_shots = input_file("SHOTS_PATH")
-    if client:
+    if has_model_provider:
         messages = [{"role": "user", "content": shots_prompt}]
         review_dir = project / "review"
         review_dir.mkdir(exist_ok=True)
@@ -592,6 +678,8 @@ def main() -> None:
                 available_models,
                 max_tokens=16000,
                 progress_path=progress_dir / f"shots-round-{round_number}.partial.js",
+                primary_client=primary_client,
+                primary_model=os.environ.get("OMNI_ROUTER_MODEL", "auto"),
             )
             shots = code_block(reply)
             (project / "src/shots.js").write_text(shots, encoding="utf-8")
@@ -637,11 +725,11 @@ def main() -> None:
             system_shots + "\n\n" + shots_prompt, encoding="utf-8"
         )
         raise RuntimeError(
-            "No OPENROUTER_API_KEY or shots_path was supplied. The shot prompt is in "
+            "No OMNI_ROUTER_API, OPENROUTER_API_KEY, or shots_path was supplied. The shot prompt is in "
             f"{project / 'shots_prompt.txt'}; provide script_path and shots_path to run manually."
         )
 
-    if client and review_pass:
+    if has_model_provider and review_pass:
         review_image = project / "review/all.jpg"
         run(
             ["node", "tools/capture.mjs", "scenes", str(review_image), "all", "1", "0.2"],
@@ -678,6 +766,8 @@ def main() -> None:
             review_messages,
             available_models,
             progress_path=progress_dir / "visual-review.partial.js",
+            primary_client=primary_client,
+            primary_model=os.environ.get("OMNI_ROUTER_MODEL", "auto"),
         )
         if review_reply.strip().upper().startswith("OK"):
             print("Visual review: OK")

@@ -34,7 +34,7 @@ on:
         required: false
         default: both
       model:
-        description: Preferred free OpenRouter model; automatically falls back to other available free models
+        description: Preferred free OpenRouter fallback model
         type: string
         required: false
         default: google/gemma-4-31b-it:free
@@ -69,8 +69,11 @@ on:
         required: false
         default: ""
     secrets:
+      OMNI_ROUTER_API:
+        description: Optional OmniRoute/Cheaper Inference API key; tried before OpenRouter
+        required: false
       OPENROUTER_API_KEY:
-        description: Optional OpenRouter key; without it provide both script_path and shots_path
+        description: Optional OpenRouter fallback key; without either key provide both script_path and shots_path
         required: false
   workflow_dispatch:
     inputs:
@@ -104,7 +107,7 @@ on:
         required: true
         default: both
       model:
-        description: Preferred free OpenRouter model; automatically falls back to other available free models
+        description: Preferred free OpenRouter fallback model
         type: string
         required: true
         default: google/gemma-4-31b-it:free
@@ -156,6 +159,7 @@ jobs:
       RENDER_DEMO: ${{ inputs.render_demo }}
       SCRIPT_PATH: ${{ inputs.script_path }}
       SHOTS_PATH: ${{ inputs.shots_path }}
+      OMNI_ROUTER_API: ${{ secrets.OMNI_ROUTER_API }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
     steps:
       - name: Check out caller repository
@@ -201,7 +205,7 @@ jobs:
       - name: Set up the Stickman engine and local voice
         run: bash action-source/faceless-videos/scripts/setup.sh
 
-      - name: Install OpenRouter API client
+      - name: Install OpenAI-compatible API client
         run: uv pip install --python "$HOME/.faceless-videos/venv/bin/python" openai
 
       - name: Generate and render videos
@@ -221,7 +225,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stickman-${{ inputs.project_name || 'blackout-week' }}-openrouter-progress
-          path: videos/**/openrouter-progress/*
+          name: stickman-${{ inputs.project_name || 'blackout-week' }}-generation-progress
+          path: videos/**/generation-progress/*
           if-no-files-found: ignore
           retention-days: 14

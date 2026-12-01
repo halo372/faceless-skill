@@ -90,6 +90,22 @@ class FreeModelFallbackTests(unittest.TestCase):
             [f"vendor/model-{number}:free" for number in range(10)],
         )
 
+    def test_fallback_chain_excludes_toolcall_models(self):
+        available = [
+            catalog_model("scaledown/toolcall:free", ["text"]),
+            catalog_model("vendor/ToolCall-model:free", ["text"]),
+            catalog_model("vendor/chat:free", ["text"]),
+        ]
+
+        self.assertEqual(
+            render_stickman.fallback_models(
+                "scaledown/toolcall:free",
+                available,
+                [{"role": "user", "content": "question"}],
+            ),
+            ["vendor/chat:free"],
+        )
+
     def test_ask_sends_discovered_models_to_openrouter(self):
         client = Mock()
         client.chat.completions.create.return_value = SimpleNamespace(
@@ -204,6 +220,87 @@ class FreeModelFallbackTests(unittest.TestCase):
             client.chat.completions.create.call_args_list[1].kwargs["model"],
             render_stickman.NVIDIA_FALLBACK_MODEL,
         )
+
+    def test_ask_falls_back_when_model_rejects_chat_request(self):
+        class FakeBadRequestError(Exception):
+            status_code = 400
+
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            FakeBadRequestError("tools are required"),
+            SimpleNamespace(
+                model="vendor/fallback:free",
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content="answer"),
+                    )
+                ],
+            ),
+        ]
+        available = [
+            catalog_model("vendor/incompatible:free", ["text"]),
+            catalog_model("vendor/fallback:free", ["text"]),
+        ]
+
+        with (
+            patch.object(render_stickman, "BAD_REQUEST_EXCEPTIONS", (FakeBadRequestError,)),
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            result = render_stickman.ask(
+                client,
+                "vendor/incompatible:free",
+                "system prompt",
+                [{"role": "user", "content": "question"}],
+                available,
+            )
+
+        self.assertEqual(result, "answer")
+        self.assertEqual(
+            [
+                call.kwargs["model"]
+                for call in client.chat.completions.create.call_args_list
+            ],
+            ["vendor/incompatible:free", "vendor/fallback:free"],
+        )
+
+    def test_ask_tries_omni_router_before_openrouter(self):
+        class FakeAPIError(Exception):
+            status_code = 503
+
+        omni_client = Mock()
+        omni_client.chat.completions.create.side_effect = FakeAPIError("unavailable")
+        openrouter = Mock()
+        openrouter.chat.completions.create.return_value = SimpleNamespace(
+            model="vendor/fallback:free",
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    message=SimpleNamespace(content="answer"),
+                )
+            ],
+        )
+
+        with (
+            patch.object(render_stickman, "API_ERROR_EXCEPTIONS", (FakeAPIError,)),
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            result = render_stickman.ask(
+                openrouter,
+                "vendor/fallback:free",
+                "system prompt",
+                [{"role": "user", "content": "question"}],
+                [catalog_model("vendor/fallback:free", ["text"])],
+                primary_client=omni_client,
+                primary_model="auto",
+            )
+
+        self.assertEqual(result, "answer")
+        self.assertEqual(
+            omni_client.chat.completions.create.call_args.kwargs["model"],
+            "auto",
+        )
+        self.assertEqual(openrouter.chat.completions.create.call_count, 1)
 
     def test_rate_limit_delay_honors_retry_after_header(self):
         error = Exception("429")
