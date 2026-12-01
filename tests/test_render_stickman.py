@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,15 @@ def catalog_model(model_id, input_modalities):
 
 
 class FreeModelFallbackTests(unittest.TestCase):
+    def setUp(self):
+        render_stickman._last_openrouter_request = 0.0
+        render_stickman._rate_limit_streak = 0
+        self.interval_patch = patch.object(
+            render_stickman, "OPENROUTER_MIN_REQUEST_INTERVAL", 0
+        )
+        self.interval_patch.start()
+        self.addCleanup(self.interval_patch.stop)
+
     def test_discovery_keeps_only_free_chat_models(self):
         response = io.BytesIO(
             json.dumps(
@@ -61,7 +71,7 @@ class FreeModelFallbackTests(unittest.TestCase):
             ["preferred:free", "vendor/vision:free"],
         )
 
-    def test_fallback_chain_stays_within_openrouter_limit(self):
+    def test_fallback_chain_includes_every_eligible_free_model(self):
         available = [catalog_model(render_stickman.NVIDIA_FALLBACK_MODEL, ["text", "image"])]
         available.extend(
             catalog_model(f"vendor/model-{number}:free", ["text"])
@@ -72,9 +82,13 @@ class FreeModelFallbackTests(unittest.TestCase):
             "preferred:free", available, [{"role": "user", "content": "question"}]
         )
 
-        self.assertEqual(len(candidates), 3)
+        self.assertEqual(len(candidates), 12)
         self.assertEqual(candidates[0], "preferred:free")
         self.assertEqual(candidates[1], render_stickman.NVIDIA_FALLBACK_MODEL)
+        self.assertEqual(
+            candidates[2:],
+            [f"vendor/model-{number}:free" for number in range(10)],
+        )
 
     def test_ask_sends_discovered_models_to_openrouter(self):
         client = Mock()
@@ -174,6 +188,7 @@ class FreeModelFallbackTests(unittest.TestCase):
         with (
             patch.object(render_stickman, "RATE_LIMIT_EXCEPTIONS", (FakeRateLimitError,)),
             patch("sys.stderr", new_callable=io.StringIO),
+            patch.object(render_stickman.time, "sleep"),
         ):
             result = render_stickman.ask(
                 client,
@@ -189,6 +204,12 @@ class FreeModelFallbackTests(unittest.TestCase):
             client.chat.completions.create.call_args_list[1].kwargs["model"],
             render_stickman.NVIDIA_FALLBACK_MODEL,
         )
+
+    def test_rate_limit_delay_honors_retry_after_header(self):
+        error = Exception("429")
+        error.response = SimpleNamespace(headers={"Retry-After": "12"})
+
+        self.assertEqual(render_stickman.rate_limit_delay(error), 12.0)
 
     def test_ask_continues_truncated_output_with_nvidia_model(self):
         client = Mock()
@@ -227,6 +248,103 @@ class FreeModelFallbackTests(unittest.TestCase):
         self.assertEqual(next_request["model"], render_stickman.NVIDIA_FALLBACK_MODEL)
         self.assertEqual(next_request["messages"][-2]["content"], "partial output")
         self.assertIn("Continue exactly", next_request["messages"][-1]["content"])
+
+    def test_ask_saves_partial_output_before_continuing(self):
+        client = Mock()
+        partial_response = SimpleNamespace(
+            model="preferred:free",
+            choices=[
+                SimpleNamespace(
+                    finish_reason="length",
+                    message=SimpleNamespace(content="partial output"),
+                )
+            ],
+        )
+        with patch("sys.stderr", new_callable=io.StringIO):
+            with tempfile.TemporaryDirectory() as directory:
+                checkpoint = Path(directory) / "progress" / "partial.txt"
+
+                continuation = SimpleNamespace(
+                    model=render_stickman.NVIDIA_FALLBACK_MODEL,
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            message=SimpleNamespace(content=" continued"),
+                        )
+                    ],
+                )
+
+                def complete_request(**_request):
+                    if checkpoint.exists():
+                        self.assertEqual(
+                            checkpoint.read_text(encoding="utf-8"),
+                            "partial output",
+                        )
+                        return continuation
+                    return partial_response
+
+                client.chat.completions.create.side_effect = complete_request
+                result = render_stickman.ask(
+                    client,
+                    "preferred:free",
+                    "system prompt",
+                    [{"role": "user", "content": "question"}],
+                    [catalog_model(render_stickman.NVIDIA_FALLBACK_MODEL, ["text", "image"])],
+                    progress_path=checkpoint,
+                )
+                self.assertEqual(result, "partial output continued")
+                self.assertEqual(checkpoint.read_text(encoding="utf-8"), result)
+
+    def test_ask_visits_all_models_until_one_completes(self):
+        client = Mock()
+        model_ids = [
+            "vendor/model-1:free",
+            "vendor/model-2:free",
+            "vendor/model-3:free",
+            "vendor/model-4:free",
+        ]
+        client.chat.completions.create.side_effect = [
+            *[
+                SimpleNamespace(
+                    model="preferred:free" if index == 0 else model_ids[index - 1],
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            message=SimpleNamespace(content=None),
+                        )
+                    ],
+                )
+                for index in range(len(model_ids))
+            ],
+            SimpleNamespace(
+                model=model_ids[-1],
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content="answer"),
+                    )
+                ],
+            ),
+        ]
+        available = [catalog_model(model_id, ["text"]) for model_id in model_ids]
+
+        with patch("sys.stderr", new_callable=io.StringIO):
+            result = render_stickman.ask(
+                client,
+                "preferred:free",
+                "system prompt",
+                [{"role": "user", "content": "question"}],
+                available,
+            )
+
+        self.assertEqual(result, "answer")
+        self.assertEqual(
+            [
+                call.kwargs["model"]
+                for call in client.chat.completions.create.call_args_list
+            ],
+            ["preferred:free", *model_ids],
+        )
 
     def test_ask_retries_length_response_with_maximum_token_limit(self):
         client = Mock()

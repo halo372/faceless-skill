@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import base64
+from email.utils import parsedate_to_datetime
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -38,6 +40,9 @@ EXTRA_VOICES = (
     "'Voice': ('am_onyx', 0.85)"
 )
 NVIDIA_FALLBACK_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+OPENROUTER_MIN_REQUEST_INTERVAL = 1.0
+_last_openrouter_request = 0.0
+_rate_limit_streak = 0
 
 
 def run(
@@ -94,6 +99,7 @@ def openrouter_client():
     return OpenAI(
         base_url="https://openrouter.ai/api/v1",
         api_key=key,
+        max_retries=0,
         default_headers={
             "HTTP-Referer": "https://github.com/halo372/faceless-skill",
             "X-OpenRouter-Title": "Faceless Stickman Video Workflow",
@@ -150,12 +156,17 @@ def fallback_models(model: str, available_models: list[dict], messages: list[dic
         for message in messages
         if isinstance(message, dict)
     )
-    candidates = [
-        item["id"]
-        for item in available_models
-        if not needs_images
-        or "image" in item.get("architecture", {}).get("input_modalities", [])
-    ]
+    candidates = []
+    for item in available_models:
+        model_id = item.get("id")
+        architecture = item.get("architecture")
+        modalities = architecture.get("input_modalities", []) if isinstance(architecture, dict) else []
+        if (
+            isinstance(model_id, str)
+            and model_id.endswith(":free")
+            and (not needs_images or "image" in modalities)
+        ):
+            candidates.append(model_id)
     nvidia_model = next(
         (item for item in available_models if item.get("id") == NVIDIA_FALLBACK_MODEL),
         None,
@@ -169,7 +180,60 @@ def fallback_models(model: str, available_models: list[dict], messages: list[dic
         if isinstance(nvidia_model, dict) and (not needs_images or nvidia_supports_images)
         else []
     )
-    return list(dict.fromkeys([model, *prioritized, *candidates]))[:3]
+    return list(dict.fromkeys([model, *prioritized, *candidates]))
+
+
+def wait_for_openrouter_slot() -> None:
+    global _last_openrouter_request
+    now = time.monotonic()
+    delay = OPENROUTER_MIN_REQUEST_INTERVAL - (now - _last_openrouter_request)
+    if delay > 0:
+        time.sleep(delay)
+    _last_openrouter_request = time.monotonic()
+
+
+def rate_limit_delay(error: Exception) -> float:
+    global _rate_limit_streak
+    _rate_limit_streak += 1
+    headers = getattr(error, "response", None)
+    headers = getattr(headers, "headers", None)
+    retry_after = headers.get("Retry-After") if headers else None
+    try:
+        return max(0.0, float(retry_after))
+    except (TypeError, ValueError):
+        if retry_after:
+            try:
+                return max(0.0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                pass
+        return min(5.0 * (2 ** (_rate_limit_streak - 1)), 60.0)
+
+
+def openrouter_completion(client, request: dict):
+    global _rate_limit_streak
+    wait_for_openrouter_slot()
+    try:
+        response = client.chat.completions.create(**request)
+    except RATE_LIMIT_EXCEPTIONS as exc:
+        delay = rate_limit_delay(exc)
+        print(
+            f"WARNING: OpenRouter rate limit received; cooling down for {delay:g}s "
+            "before the next model.",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
+        raise
+    _rate_limit_streak = 0
+    return response
+
+
+def save_progress(path: Path | None, text: str) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(path.name + ".tmp")
+    temporary_path.write_text(text, encoding="utf-8")
+    temporary_path.replace(path)
 
 
 def response_text(message) -> str | None:
@@ -194,8 +258,10 @@ def ask(
     messages: list[dict],
     available_models: list[dict],
     max_tokens: int = 32000,
+    progress_path: Path | None = None,
 ) -> str:
     candidates = fallback_models(model, available_models, messages)
+    print(f"Trying up to {len(candidates)} free chat models in sequence.")
     request_messages = [{"role": "system", "content": system}, *messages]
     attempted: list[str] = []
     accumulated = ""
@@ -220,7 +286,7 @@ def ask(
         }
 
         try:
-            response = client.chat.completions.create(**request)
+            response = openrouter_completion(client, request)
         except RATE_LIMIT_EXCEPTIONS:
             attempted.append(f"{candidate_model} (rate limited)")
             print(
@@ -246,7 +312,7 @@ def ask(
                 file=sys.stderr,
             )
             try:
-                response = client.chat.completions.create(**retry_request)
+                response = openrouter_completion(client, retry_request)
             except RATE_LIMIT_EXCEPTIONS:
                 attempted.append(f"{candidate_model} (rate limited on retry)")
                 print(
@@ -265,7 +331,9 @@ def ask(
         used_model = response_model if response_model in candidates else candidate_model
         if text:
             accumulated += text
+            save_progress(progress_path, accumulated)
         if text and finish_reason != "length":
+            save_progress(progress_path, accumulated)
             return accumulated
 
         attempted.append(f"{used_model} (finish reason: {finish_reason})")
@@ -367,14 +435,22 @@ def main() -> None:
     available_models = discover_free_models() if client else []
     if available_models:
         print(
-            f"OpenRouter found {len(available_models)} free chat models for automatic fallback."
+            f"OpenRouter found {len(available_models)} free chat models:"
         )
+        for item in available_models:
+            print(f"  - {item['id']}")
 
     run_suffix = "-".join(
         value for value in (os.environ.get("GITHUB_RUN_ID"), os.environ.get("GITHUB_RUN_ATTEMPT")) if value
     ) or "local"
     output_root = ROOT / "videos" / f"{PROJECT_NAME}-{run_suffix}"
     output_root.mkdir(parents=True, exist_ok=False)
+    progress_dir = output_root / "openrouter-progress"
+    if available_models:
+        save_progress(
+            progress_dir / "free-models.txt",
+            "\n".join(item["id"] for item in available_models) + "\n",
+        )
     project = output_root / PROJECT_NAME
     run(
         [
@@ -439,6 +515,7 @@ def main() -> None:
             [{"role": "user", "content": script_prompt}],
             available_models,
             max_tokens=6000,
+            progress_path=progress_dir / "script.partial.txt",
         )
         (project / "script.txt").write_text(code_block(reply), encoding="utf-8")
     else:
@@ -513,6 +590,7 @@ def main() -> None:
                 messages,
                 available_models,
                 max_tokens=16000,
+                progress_path=progress_dir / f"shots-round-{round_number}.partial.js",
             )
             shots = code_block(reply)
             (project / "src/shots.js").write_text(shots, encoding="utf-8")
@@ -592,7 +670,14 @@ def main() -> None:
                 ],
             },
         ]
-        review_reply = ask(client, model, system_shots, review_messages, available_models)
+        review_reply = ask(
+            client,
+            model,
+            system_shots,
+            review_messages,
+            available_models,
+            progress_path=progress_dir / "visual-review.partial.js",
+        )
         if review_reply.strip().upper().startswith("OK"):
             print("Visual review: OK")
         else:
