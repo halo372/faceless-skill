@@ -6,9 +6,10 @@ The workflow in [`.github/workflows/reusable-stickman-video.yml`](./.github/work
 can be run manually in this repository or called from another repository. It installs the Stickman files extracted
 from `faceless-videos-skill-v2.zip`, generates narration and shots through OpenRouter using the free
 `google/gemma-4-31b-it:free` model by default, renders the requested aspect ratio(s), and uploads the rendered
-videos and project files as a workflow artifact. If that model is rate-limited or unavailable, the script fetches
-OpenRouter's current free chat models and automatically tries other free models. Visual-review fallbacks are
-restricted to models that accept image input.
+MP4 file(s) as a workflow artifact. The artifact contains only the finished video(s), not the generated project
+files; GitHub downloads workflow artifacts as a ZIP archive. If the preferred model is rate-limited or unavailable,
+the script fetches OpenRouter's current free chat models and automatically tries up to two alternatives.
+Visual-review fallbacks are restricted to models that accept image input.
 
 Add `OPENROUTER_API_KEY` as a repository or organization Actions secret. A caller workflow can invoke it like this:
 

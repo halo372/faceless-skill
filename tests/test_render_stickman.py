@@ -61,6 +61,19 @@ class FreeModelFallbackTests(unittest.TestCase):
             ["preferred:free", "vendor/vision:free"],
         )
 
+    def test_fallback_chain_stays_within_openrouter_limit(self):
+        available = [
+            catalog_model(f"vendor/model-{number}:free", ["text"])
+            for number in range(10)
+        ]
+
+        candidates = render_stickman.fallback_models(
+            "preferred:free", available, [{"role": "user", "content": "question"}]
+        )
+
+        self.assertEqual(len(candidates), 3)
+        self.assertEqual(candidates[0], "preferred:free")
+
     def test_ask_sends_discovered_models_to_openrouter(self):
         client = Mock()
         client.chat.completions.create.return_value = SimpleNamespace(

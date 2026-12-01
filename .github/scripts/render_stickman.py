@@ -159,7 +159,7 @@ def fallback_models(model: str, available_models: list[dict], messages: list[dic
         if not needs_images
         or "image" in item.get("architecture", {}).get("input_modalities", [])
     ]
-    return list(dict.fromkeys([model, *candidates]))
+    return list(dict.fromkeys([model, *candidates]))[:3]
 
 
 def ask(
@@ -216,7 +216,13 @@ def require_valid_settings() -> tuple[list[str], int, int]:
     return aspects, workers, rounds
 
 
-def render_project(project: Path, name: str, aspects: list[str], workers: int) -> None:
+def render_project(
+    project: Path,
+    name: str,
+    aspects: list[str],
+    workers: int,
+    output_dir: Path | None = None,
+) -> None:
     capture = ["node", "tools/capture.mjs"]
     run(capture + ["cues", "data/cues.json"], cwd=project)
     duration_output = run(
@@ -248,6 +254,9 @@ def render_project(project: Path, name: str, aspects: list[str], workers: int) -
             cwd=project,
         )
         master.unlink()
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(share, output_dir / share.name)
         print(f"Rendered: {share}")
 
 
@@ -516,7 +525,8 @@ def main() -> None:
         run(["node", "tools/capture.mjs", "check"], cwd=demo)
         render_project(demo, f"{PROJECT_NAME}_demo", aspects, workers)
 
-    render_project(project, PROJECT_NAME, aspects, workers)
+    final_videos = output_root / "final-videos"
+    render_project(project, PROJECT_NAME, aspects, workers, output_dir=final_videos)
     print(f"Completed project: {project}")
 
 
